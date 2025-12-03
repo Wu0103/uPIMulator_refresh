@@ -1,0 +1,15 @@
+#!/bin/bash
+#BSUB -J RunAllBenchs
+#BSUB -n 32
+#BSUB -q bmcpu
+#BSUB -e RunAllBenchs.err
+#BSUB -o RunAllBenchs.out
+
+# Set environment variable to skip Docker compilation in cluster environment
+# export SKIP_DOCKER_COMPILE=1
+
+# cd script
+# python build.py
+# cd ..
+
+python run_benchmarks.py

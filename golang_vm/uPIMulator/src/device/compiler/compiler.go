@@ -26,7 +26,7 @@ func (this *Compiler) Init(command_line_parser *misc.CommandLineParser) {
 
 	this.num_tasklets = int(command_line_parser.IntParameter("num_tasklets"))
 
-	this.Build()
+	// this.Build()
 }
 
 func (this *Compiler) Build() {
@@ -42,8 +42,8 @@ func (this *Compiler) Build() {
 }
 
 func (this *Compiler) Compile() {
-	this.CompileBenchmark()
-	this.CompileSdk()
+	// this.CompileBenchmark()
+	// this.CompileSdk()
 }
 
 func (this *Compiler) CompileBenchmark() {

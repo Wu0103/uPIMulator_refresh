@@ -100,7 +100,7 @@ func InitCommandLineParser() *misc.CommandLineParser {
 		"1",
 		"number of ranks per channel",
 	)
-	command_line_parser.AddOption(misc.INT, "num_dpus_per_rank", "4", "number of DPUs per rank")
+	command_line_parser.AddOption(misc.INT, "num_dpus_per_rank", "64", "number of DPUs per rank")
 
 	command_line_parser.AddOption(misc.INT, "num_vm_channels", "1", "number of VM memory channels")
 	command_line_parser.AddOption(
@@ -123,12 +123,12 @@ func InitCommandLineParser() *misc.CommandLineParser {
 	command_line_parser.AddOption(
 		misc.STRING,
 		"root_dirpath",
-		"/home/huanglab/work/uPIMulator/golang_vm/uPIMulator",
+		"/hpc/home/connect.xwu103/uPIMulator_refresh/golang_vm/uPIMulator",
 		"path to the root directory",
 	)
 
 	command_line_parser.AddOption(misc.STRING, "bin_dirpath",
-		"/home/huanglab/work/uPIMulator/golang_vm/uPIMulator/bin", "path to the bin directory")
+		"/hpc/home/connect.xwu103/uPIMulator_refresh/golang_vm/uPIMulator/bin", "path to the bin directory")
 
 	command_line_parser.AddOption(misc.INT, "logic_frequency", "350", "DPU logic frequency in MHz")
 	command_line_parser.AddOption(misc.INT, "memory_frequency", "2400",
