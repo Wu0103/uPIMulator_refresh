@@ -18,10 +18,20 @@ type MemoryController struct {
 	row_buffer       *RowBuffer
 	mram             *Mram
 
+	// input_q / wait_q / memory_command_q / ready_q are the existing DMA
+	// and memory–command queues. They implement the normal FR-FCFS
+	// scheduling path for demand READ/WRITE traffic.
 	input_q          *DmaCommandQ
 	wait_q           *DmaCommandQ
 	memory_command_q *MemoryCommandQ
 	ready_q          *DmaCommandQ
+
+	// priority_q is a small side queue for maintenance–type commands such
+	// as REFRESH. It bypasses the normal FR-FCFS scheduler to ensure
+	// refresh has higher priority than demand traffic.
+	priority_q *MemoryCommandQ
+
+	refresh_manager *RefreshManager
 
 	stat_factory *misc.StatFactory
 }
@@ -55,6 +65,10 @@ func (this *MemoryController) Init(
 	this.row_buffer = new(RowBuffer)
 	this.row_buffer.Init(channel_id, rank_id, dpu_id, command_line_parser)
 
+	this.refresh_manager = new(RefreshManager)
+	this.refresh_manager.Init(channel_id, rank_id, dpu_id, command_line_parser)
+	this.refresh_manager.ConnectMemoryController(this)
+
 	this.mram = nil
 
 	this.input_q = new(DmaCommandQ)
@@ -69,6 +83,9 @@ func (this *MemoryController) Init(
 	this.ready_q = new(DmaCommandQ)
 	this.ready_q.Init(-1, 0)
 
+	this.priority_q = new(MemoryCommandQ)
+	this.priority_q.Init(-1, 0)
+
 	name := fmt.Sprintf("MemoryController[%d_%d_%d]", channel_id, rank_id, dpu_id)
 	this.stat_factory = new(misc.StatFactory)
 	this.stat_factory.Init(name)
@@ -77,11 +94,13 @@ func (this *MemoryController) Init(
 func (this *MemoryController) Fini() {
 	this.memory_scheduler.Fini()
 	this.row_buffer.Fini()
+	this.refresh_manager.Fini()
 
 	this.input_q.Fini()
 	this.wait_q.Fini()
 	this.memory_command_q.Fini()
 	this.ready_q.Fini()
+	this.priority_q.Fini()
 }
 
 func (this *MemoryController) ConnectMram(mram *Mram) {
@@ -112,7 +131,8 @@ func (this *MemoryController) IsEmpty() bool {
 		this.input_q.IsEmpty() &&
 		this.wait_q.IsEmpty() &&
 		this.memory_command_q.IsEmpty() &&
-		this.ready_q.IsEmpty()
+		this.ready_q.IsEmpty() &&
+		this.priority_q.IsEmpty()
 }
 
 func (this *MemoryController) CanPush() bool {
@@ -193,6 +213,12 @@ func (this *MemoryController) Flush() {
 }
 
 func (this *MemoryController) Cycle() {
+	// 1) Give the refresh manager a chance to inject new REFRESH commands.
+	this.refresh_manager.Tick()
+	// 2) Give priority to maintenance commands (e.g., REFRESH) before
+	// feeding the normal memory_command_q from the scheduler.
+	this.ServicePriorityQ()
+	// 3) Run the original demand path.
 	this.ServiceInputQ()
 	this.ServiceScheduler()
 	this.ServiceMemoryCommandQ()
@@ -206,6 +232,7 @@ func (this *MemoryController) Cycle() {
 	this.wait_q.Cycle()
 	this.memory_command_q.Cycle()
 	this.ready_q.Cycle()
+	this.priority_q.Cycle()
 
 	this.stat_factory.Increment("memory_cycle", 1)
 }
@@ -232,6 +259,17 @@ func (this *MemoryController) ServiceMemoryCommandQ() {
 	}
 }
 
+func (this *MemoryController) ServicePriorityQ() {
+	// Move high–priority commands (currently only REFRESH) into the normal
+	// memory command queue. Once they are inside memory_command_q they are
+	// treated uniformly by the row buffer pipeline, but they were not
+	// subject to FR-FCFS reordering.
+	if this.priority_q.CanPop(1) && this.memory_command_q.CanPush(1) {
+		memory_command := this.priority_q.Pop()
+		this.memory_command_q.Push(memory_command)
+	}
+}
+
 func (this *MemoryController) ServiceRowBuffer() {
 	if this.row_buffer.CanPop() {
 		memory_command := this.row_buffer.Pop()
@@ -240,6 +278,11 @@ func (this *MemoryController) ServiceRowBuffer() {
 		if memory_operation == ACTIVATION {
 			return
 		} else if memory_operation == PRECHARGE {
+			return
+		} else if memory_operation == REFRESH {
+			// RowBuffer already accounted for refresh timing and statistics.
+			// Nothing else is required at the controller level besides
+			// releasing the placeholder command.
 			return
 		} else if memory_operation == READ {
 			address := memory_command.Address()
@@ -283,4 +326,38 @@ func (this *MemoryController) Min(x int64, y int64) int64 {
 	} else {
 		return y
 	}
+}
+
+func (this *MemoryController) ScheduleRefresh(cycle int64) bool {
+	// Called by RefreshManager once per t_refresh interval to enqueue
+	// a REFRESH command. We attach the "ideal" schedule cycle to the
+	// command so that the row buffer can later compute how long this
+	// refresh was delayed (wait time and total impact window).
+	if !this.CanPushPriority() {
+		return false
+	}
+
+	memory_command := new(MemoryCommand)
+	memory_command.InitRefresh(REFRESH)
+	memory_command.SetScheduledCycle(cycle)
+	this.PushPriority(memory_command)
+	this.stat_factory.Increment("num_refresh_schedule", 1)
+	return true
+}
+
+func (this *MemoryController) RefreshManager() *RefreshManager {
+	return this.refresh_manager
+}
+
+func (this *MemoryController) CanPushPriority() bool {
+	return this.priority_q.CanPush(1)
+}
+
+func (this *MemoryController) PushPriority(memory_command *MemoryCommand) {
+	if !this.CanPushPriority() {
+		err := errors.New("priority queue cannot be pushed")
+		panic(err)
+	}
+
+	this.priority_q.Push(memory_command)
 }

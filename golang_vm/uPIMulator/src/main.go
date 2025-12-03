@@ -123,12 +123,12 @@ func InitCommandLineParser() *misc.CommandLineParser {
 	command_line_parser.AddOption(
 		misc.STRING,
 		"root_dirpath",
-		"/home/via/uPIMulator/golang_vm/uPIMulator",
+		"/home/huanglab/work/uPIMulator/golang_vm/uPIMulator",
 		"path to the root directory",
 	)
 
 	command_line_parser.AddOption(misc.STRING, "bin_dirpath",
-		"/home/via/uPIMulator/golang_vm/uPIMulator/bin", "path to the bin directory")
+		"/home/huanglab/work/uPIMulator/golang_vm/uPIMulator/bin", "path to the bin directory")
 
 	command_line_parser.AddOption(misc.INT, "logic_frequency", "350", "DPU logic frequency in MHz")
 	command_line_parser.AddOption(misc.INT, "memory_frequency", "2400",
@@ -161,6 +161,18 @@ func InitCommandLineParser() *misc.CommandLineParser {
 	command_line_parser.AddOption(misc.INT, "t_rp", "32", "DPU MRAM t_rp timing parameter [cycle]")
 	command_line_parser.AddOption(misc.INT, "t_cl", "32", "DPU MRAM t_cl timing parameter [cycle]")
 	command_line_parser.AddOption(misc.INT, "t_bl", "8", "DPU MRAM t_bl timing parameter [cycle]")
+	command_line_parser.AddOption(
+		misc.INT,
+		"t_rfc",
+		"260",
+		"DPU MRAM t_rfc timing parameter [cycle] (refresh operation time)",
+	)
+	command_line_parser.AddOption(
+		misc.INT,
+		"t_refresh",
+		"7800",
+		"DPU MRAM t_refresh timing parameter [cycle] (refresh interval)",
+	)
 
 	return command_line_parser
 }

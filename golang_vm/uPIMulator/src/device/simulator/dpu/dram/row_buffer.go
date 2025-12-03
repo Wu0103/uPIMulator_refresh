@@ -7,6 +7,15 @@ import (
 	"uPIMulator/src/misc"
 )
 
+// RowBuffer models the DRAM row buffer pipeline and timing for a single DPU.
+// It now also tracks refresh windows:
+//   - when a REFRESH was supposed to be scheduled (scheduled_at),
+//   - how long it waited before execution (wait_cycles),
+//   - how long it actually executed (t_rfc),
+//   - and how long the system was under refresh constraints in total
+//     (impact_cycles).
+// These metrics are exported through StatFactory and are purely observational;
+// they do not change the functional behavior of the pipeline.
 type RowBuffer struct {
 	channel_id int
 	rank_id    int
@@ -17,6 +26,7 @@ type RowBuffer struct {
 	t_cl          int64
 	t_bl          int64
 	t_rp          int64
+	t_rfc         int64
 	wordline_size int64
 
 	mram        *Mram
@@ -30,6 +40,20 @@ type RowBuffer struct {
 	io_q         *MemoryCommandQ
 	bus_q        *MemoryCommandQ
 	precharge_q  *MemoryCommandQ
+	refresh_q    *MemoryCommandQ
+
+	// cycles is the local row–buffer cycle counter used only for stats.
+	cycles                      int64
+	// refresh_window_active is true from the moment we first observe a
+	// REFRESH command for this row buffer until the refresh command has
+	// fully completed. Within this window we accumulate several metrics.
+	refresh_window_active       bool
+	// refresh_window_scheduled_at records when the refresh should have
+	// been scheduled (ideal cycle), as carried by MemoryCommand metadata.
+	refresh_window_scheduled_at int64
+	// refresh_exec_start_cycle is the cycle when REFRESH actually entered
+	// the refresh_q (i.e., started executing t_rfc).
+	refresh_exec_start_cycle    int64
 
 	stat_factory *misc.StatFactory
 }
@@ -60,6 +84,7 @@ func (this *RowBuffer) Init(
 	this.t_cl = command_line_parser.IntParameter("t_cl")
 	this.t_bl = command_line_parser.IntParameter("t_bl")
 	this.t_rp = command_line_parser.IntParameter("t_rp")
+	this.t_rfc = command_line_parser.IntParameter("t_rfc")
 	this.wordline_size = command_line_parser.IntParameter("wordline_size")
 
 	this.mram = nil
@@ -84,6 +109,14 @@ func (this *RowBuffer) Init(
 	this.precharge_q = new(MemoryCommandQ)
 	this.precharge_q.Init(1, this.t_rp)
 
+	this.refresh_q = new(MemoryCommandQ)
+	this.refresh_q.Init(1, this.t_rfc)
+
+	this.cycles = 0
+	this.refresh_window_active = false
+	this.refresh_window_scheduled_at = 0
+	this.refresh_exec_start_cycle = 0
+
 	name := fmt.Sprintf("RowBuffer[%d_%d_%d]", channel_id, rank_id, dpu_id)
 	this.stat_factory = new(misc.StatFactory)
 	this.stat_factory.Init(name)
@@ -96,6 +129,7 @@ func (this *RowBuffer) Fini() {
 	this.io_q.Fini()
 	this.bus_q.Fini()
 	this.precharge_q.Fini()
+	this.refresh_q.Fini()
 }
 
 func (this *RowBuffer) ConnectMram(mram *Mram) {
@@ -115,7 +149,8 @@ func (this *RowBuffer) IsEmpty() bool {
 	return this.input_q.IsEmpty() && this.ready_q.IsEmpty() && this.activation_q.IsEmpty() &&
 		this.io_q.IsEmpty() &&
 		this.bus_q.IsEmpty() &&
-		this.precharge_q.IsEmpty()
+		this.precharge_q.IsEmpty() &&
+		this.refresh_q.IsEmpty()
 }
 
 func (this *RowBuffer) CanPush() bool {
@@ -151,14 +186,36 @@ func (this *RowBuffer) Flush() {
 		this.row_address = nil
 		this.row_buffer = nil
 	}
+
+	if !this.refresh_q.IsEmpty() {
+		err := errors.New("refresh queue is not empty during flush")
+		panic(err)
+	}
+
+	this.refresh_window_active = false
 }
 
 func (this *RowBuffer) Cycle() {
+	this.cycles++
+	if this.refresh_window_active {
+		// Every cycle in which we are inside a refresh window counts
+		// towards the total refresh_window_cycles statistic.
+		this.stat_factory.Increment("refresh_window_cycles", 1)
+		if this.hasOutstandingWorkExcludingRefresh() {
+			// This counter measures how often the refresh window overlaps
+			// with other outstanding ACT/READ/WRITE/PRECHARGE activity,
+			// giving a notion of how frequently refresh conflicts with
+			// demand traffic.
+			this.stat_factory.Increment("refresh_window_busy_cycles", 1)
+		}
+	}
+
 	this.ServiceInputQ()
 	this.ServiceActivationQ()
 	this.ServiceIoQ()
 	this.ServiceBusQ()
 	this.ServicePrechargeQ()
+	this.ServiceRefreshQ()
 
 	this.input_q.Cycle()
 	this.ready_q.Cycle()
@@ -167,6 +224,7 @@ func (this *RowBuffer) Cycle() {
 	this.io_q.Cycle()
 	this.bus_q.Cycle()
 	this.precharge_q.Cycle()
+	this.refresh_q.Cycle()
 }
 
 func (this *RowBuffer) ServiceInputQ() {
@@ -192,6 +250,27 @@ func (this *RowBuffer) ServiceInputQ() {
 		} else if memory_operation == PRECHARGE {
 			if this.activation_q.IsEmpty() && this.io_q.IsEmpty() && this.bus_q.IsEmpty() && this.precharge_q.IsEmpty() {
 				this.precharge_q.Push(memory_command)
+				this.input_q.Pop()
+			}
+		} else if memory_operation == REFRESH {
+			// REFRESH commands are serialized through refresh_q. We first
+			// mark the beginning of a refresh window and record when the
+			// refresh was supposed to be scheduled (from command metadata),
+			// then only when the row buffer is completely idle do we
+			// actually enqueue it into refresh_q and start timing t_rfc.
+			this.trackRefreshWindowMetadata(memory_command)
+
+			if this.canServeRefresh() {
+				wait_cycles := this.cycles - this.refresh_window_scheduled_at
+				if wait_cycles < 0 {
+					wait_cycles = 0
+				}
+
+				this.stat_factory.Increment("refresh_wait_cycles", wait_cycles)
+				this.stat_factory.Increment("num_refreshes", 1)
+
+				this.refresh_exec_start_cycle = this.cycles
+				this.refresh_q.Push(memory_command)
 				this.input_q.Pop()
 			}
 		} else {
@@ -281,6 +360,28 @@ func (this *RowBuffer) ServicePrechargeQ() {
 	}
 }
 
+func (this *RowBuffer) ServiceRefreshQ() {
+	if this.refresh_q.CanPop(1) && this.ready_q.CanPush(1) {
+		memory_command := this.refresh_q.Pop()
+		this.ready_q.Push(memory_command)
+
+		exec_cycles := this.cycles - this.refresh_exec_start_cycle
+		if exec_cycles < 0 {
+			exec_cycles = 0
+		}
+
+		impact_cycles := this.cycles - this.refresh_window_scheduled_at
+		if impact_cycles < 0 {
+			impact_cycles = 0
+		}
+
+		this.stat_factory.Increment("refresh_exec_cycles", exec_cycles)
+		this.stat_factory.Increment("refresh_impact_cycles", impact_cycles)
+
+		this.refresh_window_active = false
+	}
+}
+
 func (this *RowBuffer) ReadFromMram() *encoding.ByteStream {
 	if this.row_address == nil {
 		err := errors.New("row address is not set")
@@ -345,4 +446,41 @@ func (this *RowBuffer) Index(address int64) int {
 	}
 
 	return int(address - *this.row_address)
+}
+
+func (this *RowBuffer) trackRefreshWindowMetadata(memory_command *MemoryCommand) {
+	if !this.refresh_window_active {
+		this.refresh_window_active = true
+		if memory_command.HasScheduledCycle() {
+			this.refresh_window_scheduled_at = memory_command.ScheduledCycle()
+		} else {
+			this.refresh_window_scheduled_at = this.cycles
+		}
+	}
+}
+
+func (this *RowBuffer) canServeRefresh() bool {
+	return this.refresh_q.CanPush(1) &&
+		this.activation_q.IsEmpty() &&
+		this.io_q.IsEmpty() &&
+		this.bus_q.IsEmpty() &&
+		this.precharge_q.IsEmpty() &&
+		this.row_address == nil
+}
+
+func (this *RowBuffer) hasOutstandingWorkExcludingRefresh() bool {
+	if !this.activation_q.IsEmpty() {
+		return true
+	}
+	if !this.io_q.IsEmpty() {
+		return true
+	}
+	if !this.bus_q.IsEmpty() {
+		return true
+	}
+	if !this.precharge_q.IsEmpty() {
+		return true
+	}
+
+	return false
 }
